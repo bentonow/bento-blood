@@ -51,7 +51,7 @@ pub fn main() -> u8 {
         let secret = std.sys.Env.var("BENTO_SECRET_KEY") ?? ""
         let site = std.sys.Env.var("BENTO_SITE_UUID") ?? ""
         let client = bento.Client.new(key, secret, site)
-        provide { http.ClientFetch(http.ClientFetchConfig.default()) } {
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
             let result: Option<str> = try client.find_by_email("reader@example.com")
             if result.is_some() { 0 } else { 1 }
         }
