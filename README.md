@@ -1,13 +1,13 @@
-# Bento for Blood
+# Send emails with Blood Lang and Bento
 
-Use Bento from a server-side [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) app. The SDK covers all 90 operations in the [Bento API specification](https://github.com/bentonow/api/blob/0c76b651affbe22d0117d5e73ca8a00544280628/bento-api.yaml).
+Send transactional emails from a [Blood](https://blood-lang.org/) app with the [Bento](https://bentonow.com/) email API. The Bento SDK for Blood also lets you manage subscribers and track events that trigger email automations.
 
 > [!WARNING]
 > Experimental. Blood's [TLS and cryptography are unaudited](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/http). Use test credentials and test data only. Never put a Bento secret key in browser or mobile code.
 
-## Install
+## Install the Bento SDK for Blood
 
-Add these entries to your app's `package.blood`. If you use a workspace, put `grants` in `workspace.blood`.
+Use [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19). Add these entries to your app's `package.blood`. If you use a workspace, put `grants` in `workspace.blood`.
 
 ```blood
 deps: [
@@ -23,9 +23,32 @@ grants: [
 
 Both dependencies need the capabilities that Blood's HTTP package declares. Run `blood pkg lock` and commit `package.lock` to pin the versions.
 
-## Track a signup offline
+## Send a transactional HTML email in Blood
 
-Add this test to your app and run `blood test`. The stub checks the method, path, and site UUID. No event reaches Bento.
+This example sends an order confirmation to a local HTTP stub. Add it to your app and run `blood test`. The test passes when the SDK posts to Bento's email endpoint with the expected site UUID. No email leaves your machine.
+
+```blood
+test "send an order confirmation" {
+    let client = bento.Client.new("public", "secret", "site")
+    let email = bento.Email {
+        from: "orders@example.com",
+        to: "reader@example.com",
+        subject: "Order 42 confirmed",
+        html_body: "<p>Thanks for your order. We'll email you when it ships.</p>",
+        transactional: true,
+    }
+    let route = http.StubRoute.text(.Post, .Target { target: "/api/v1/batch/emails?site_uuid=site" }, 200, "{\"results\":1}")
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(move route)) } {
+        assert (client.send_email(email) ?? "") == "{\"results\":1}"
+    }
+}
+```
+
+For a network request, use the client and HTTP provider in [Look up a subscriber](#look-up-a-subscriber). Call `client.send_email(email)` with a sender listed as an author on your Bento site.
+
+## Track a signup for email automation
+
+Use `client.track` to record a custom event. This test checks the request locally without triggering a workflow.
 
 ```blood
 test "track a signup" {
@@ -59,7 +82,9 @@ pub fn main() -> u8 {
 }
 ```
 
-## Choose a method
+## Bento API methods and errors
+
+The SDK covers all 90 operations in the [Bento API specification](https://github.com/bentonow/api/blob/0c76b651affbe22d0117d5e73ca8a00544280628/bento-api.yaml).
 
 - `client.subscribe(email)` creates a subscriber and can trigger automations. Use `client.import_subscribers(body)` for imports.
 - `client.track(event)` sends one `bento.Event`. Pass `details` and `fields` as JSON object strings.
