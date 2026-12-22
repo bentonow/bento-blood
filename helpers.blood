@@ -1,0 +1,50 @@
+namespace bento
+
+pub fn Client.find_by_email(client: Client, email: str) -> str
+    needs { http.Client } fails { InvalidRequest, http.InvalidHeader, http.ClientError, ApiError, InvalidResponse } {
+    if email.is_empty() { fail .MissingParameter }
+    client.find_subscriber(FindSubscriberFilters { email: .Some(email.clone()) })?
+}
+
+pub fn Client.subscribe(client: Client, email: str) -> str
+    needs { http.Client } fails { InvalidRequest, http.InvalidHeader, http.ClientError, ApiError, InvalidResponse } {
+    if email.is_empty() { fail .MissingParameter }
+    client.create_subscriber("{\"subscriber\":{\"email\":${std.json.encode(email)}}}")?
+}
+
+pub struct Event {
+    pub email: str,
+    pub event_type: str,
+    pub details: str = "{}",
+    pub fields: str = "{}",
+}
+
+pub fn Event.to_json(event: Event) -> str fails { InvalidRequest } {
+    if event.email.is_empty() || event.event_type.is_empty() { fail .MissingParameter }
+    if !valid_json(event.details, true) || !valid_json(event.fields, true) { fail .InvalidBody }
+    let email = std.json.encode(event.email)
+    let name = std.json.encode(event.event_type)
+    "{\"email\":$email,\"type\":$name,\"details\":${event.details},\"fields\":${event.fields}}"
+}
+
+pub fn Client.track(client: Client, event: Event) -> str
+    needs { http.Client } fails { InvalidRequest, http.InvalidHeader, http.ClientError, ApiError, InvalidResponse } {
+    client.create_events("{\"events\":[${event.to_json()?}]}")?
+}
+
+@derive(std.Json)
+pub struct Email {
+    pub from: str,
+    pub to: str,
+    pub subject: str,
+    pub html_body: str,
+    pub transactional: bool = false,
+}
+
+pub fn Client.send_email(client: Client, email: Email) -> str
+    needs { http.Client } fails { InvalidRequest, http.InvalidHeader, http.ClientError, ApiError, InvalidResponse } {
+    if email.from.is_empty() || email.to.is_empty() || email.subject.is_empty() || email.html_body.is_empty() {
+        fail .MissingParameter
+    }
+    client.send_emails("{\"emails\":[${std.json.encode(email)}]}")?
+}

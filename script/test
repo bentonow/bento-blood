@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+case "$(blood --version)" in
+    "blood 0.0.19 "*) ;;
+    *) echo "Use Blood 0.0.19" >&2; exit 1 ;;
+esac
+blood pkg fetch
+blood check
+blood test

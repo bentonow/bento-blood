@@ -1,0 +1,131 @@
+namespace bento
+
+pub struct Client {
+    priv authorization: str,
+    pub site_uuid: str,
+    pub base_url: str = "https://app.bentonow.com",
+}
+
+pub fn Client.new(publishable_key: str, secret_key: str, site_uuid: str = "") -> Client {
+    let auth = if publishable_key.is_empty() || secret_key.is_empty() || publishable_key.contains(":") {
+        ""
+    } else {
+        "Basic ${std.enc.base64_str("$publishable_key:$secret_key", .Standard)}"
+    }
+    Client { authorization: auth, site_uuid: site_uuid.clone() }
+}
+
+@derive(Copy)
+pub enum InvalidRequest {
+    MissingKeys,
+    MissingSite,
+    MissingParameter,
+    InvalidPath,
+    InvalidBody,
+}
+
+pub struct ApiError {
+    pub status: u16,
+    pub code: str,
+    pub message: str,
+    pub body: str,
+    pub retry_after: Option<str>,
+}
+
+@derive(Copy)
+pub struct InvalidResponse {}
+
+@derive(Copy)
+priv enum Scope { Account, Site, Public }
+
+priv fn encode(value: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits.byte(b.to_u64() / 16))
+            out.push_byte(digits.byte(b.to_u64() % 16))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn segment(value: str) -> str fails { InvalidRequest } {
+    if value.is_empty() || value == "." || value == ".." { fail .InvalidPath }
+    encode(value)
+}
+
+priv fn valid_json(text: str, object_only: bool) -> bool {
+    let cursor = std.json.Cursor.new(text)
+    if object_only && !((cursor.kind() ?? .Null) is .Object) { return false }
+    cursor.skip_value() catch { std.json.Bad { .. } => return false }
+    cursor.at_end()
+}
+
+priv struct Request {
+    pub method: http.Method,
+    pub path: str,
+    pub scope: Scope,
+    pub query: Vec<str> = [],
+    pub body: Option<str> = .None,
+    pub origin: Option<str> = .None,
+}
+
+priv fn prepare(client: Client, spec: Request) -> http.ClientRequest fails { InvalidRequest, http.InvalidHeader } {
+    let base = client.base_url.clone()
+    if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let url = "$base${spec.path}"
+    if !(spec.scope is .Account) {
+        if client.site_uuid.is_empty() { fail .MissingSite }
+        url.push("?site_uuid=${encode(client.site_uuid)}")
+    }
+    if !spec.query.is_empty() {
+        url.push(if spec.scope is .Account { "?" } else { "&" })
+        url.push(std.text.join(spec.query, "&"))
+    }
+    let req = http.ClientRequest.new(spec.method, url)
+    req.headers.set("User-Agent", "bento-blood/0.1.0")?
+    req.headers.set("Accept", "application/json")?
+    if !(spec.scope is .Public) {
+        if client.authorization.is_empty() { fail .MissingKeys }
+        req.headers.set("Authorization", client.authorization)?
+    }
+    if spec.origin is .Some(origin) {
+        if origin.is_empty() { fail .MissingParameter }
+        req.headers.set("Origin", origin)?
+    }
+    if spec.body is .Some(body) {
+        if !valid_json(body, true) { fail .InvalidBody }
+        let data = std.json.Cursor.new(body)
+        if !(spec.scope is .Account) && (data.get_field("site_uuid") ?? .None).is_some() {
+            fail .InvalidBody
+        }
+        return req.with_json_body(body)
+    }
+    req
+}
+
+priv fn call(client: Client, spec: Request) -> str needs { http.Client }
+    fails { InvalidRequest, http.InvalidHeader, http.ClientError, ApiError, InvalidResponse } {
+    let req = prepare(client, spec)?
+    let response = http.Client.execute(req)?
+    if !response.is_ok() {
+        let data = std.json.Cursor.new(response.bytes())
+        fail ApiError {
+            status: response.status,
+            code: data.str_or("code", "") ?? "",
+            message: data.str_or("error", data.str_or("message", "") ?? "") ?? "",
+            body: response.text() ?? "",
+            retry_after: response.header("Retry-After"),
+        }
+    }
+    if response.status == 204 { return "" }
+    let text = response.text()?
+    if !valid_json(text, false) { fail InvalidResponse {} }
+    text
+}

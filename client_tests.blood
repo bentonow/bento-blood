@@ -1,0 +1,114 @@
+namespace bento
+
+priv fn sample() -> Client {
+    Client.new("pub", "secret", "site")
+}
+
+priv fn route(method: http.Method, target: str, status: u16, text: str) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_route(http.StubRoute.text(method, .Url { url: "https://app.bentonow.com$target" }, status, text))
+}
+
+test "Basic auth uses the publishable key first and always includes a User-Agent" {
+    let client = sample()
+    client.base_url = "https://example.test/"
+    client.site_uuid = "a+b"
+    let req = prepare(client, Request { method: .Post, scope: .Site, path: "/api/v1/batch/events", body: .Some("{\"events\":[]}") }) ?? http.ClientRequest.get("")
+    assert req.url == "https://example.test/api/v1/batch/events?site_uuid=a%2Bb"
+    assert req.headers.get("Authorization") == .Some("Basic cHViOnNlY3JldA==")
+    assert req.headers.get("User-Agent") == .Some("bento-blood/0.1.0")
+    assert req.body == .Json { data: "{\"events\":[]}" }
+}
+
+test "public push calls omit Basic auth even on an authenticated client" {
+    let req = prepare(sample(), Request { method: .Post, scope: .Public, path: "/api/v1/push/web/subscriptions", origin: .Some("https://example.test") }) ?? http.ClientRequest.get("")
+    assert !req.headers.contains("Authorization")
+    assert req.headers.get("Origin") == .Some("https://example.test")
+    provide { http.Client.Stub(route(.Post, "/api/v1/push/opens?site_uuid=site", 200, "{}")) } {
+        assert (Client.new("", "", "site").report_push_open("{}") ?? "") == "{}"
+    }
+}
+
+test "account requests work without a site" {
+    provide { http.Client.Stub(route(.Get, "/api/v1/user", 200, "{}")) } {
+        assert (Client.new("pub", "secret").get_current_user() ?? "") == "{}"
+    }
+}
+
+priv fn rejected(client: Client, spec: Request) -> bool {
+    let req: Option<http.ClientRequest> = try prepare(client, spec)
+    req.is_none()
+}
+
+test "reject missing credentials, missing site, unsafe path segments and invalid JSON" {
+    let spec = Request { method: .Post, scope: .Site, path: "/api/v1/batch/events" }
+    assert rejected(Client.new("pub", "secret"), spec)
+    assert rejected(Client.new("", "", "site"), spec)
+    assert (try segment("..")).is_err()
+    assert (segment("a/b") ?? "") == "a%2Fb"
+    spec.body = .Some("{\"site_uuid\":\"other\"}")
+    assert rejected(sample(), spec)
+    spec.body = .Some("{}{}")
+    assert rejected(sample(), spec)
+}
+
+test "encode email and nested time filters" {
+    provide { http.Client.Stub(route(.Get, "/api/v1/fetch/subscribers?site_uuid=site&email=a%2Bb%40example.com", 200, "{}")) } {
+        assert (sample().find_by_email("a+b@example.com") ?? "") == "{}"
+    }
+    provide { http.Client.Stub(route(.Get, "/api/v1/fetch/exports/events?site_uuid=site&limit=10&type=page%20view&created_at%5Bgt%5D=2026-01-01", 200, "{}")) } {
+        let filters = ExportEventsFilters { limit: .Some(10), created_at_gt: .Some("2026-01-01") }
+        assert (sample().export_events("page view", filters) ?? "") == "{}"
+    }
+}
+
+test "subscriber creation and HTML mail" {
+    provide { http.Client.Stub(route(.Post, "/api/v1/fetch/subscribers?site_uuid=site", 201, "{}")) } {
+        assert (sample().subscribe("a@example.com") ?? "") == "{}"
+    }
+    let email = Email { from: "a@example.com", to: "b@example.com", subject: "Hi", html_body: "<p>Hello</p>" }
+    let text = std.json.encode(email)
+    assert (std.json.Cursor.new(text).str_or("html_body", "") ?? "") == email.html_body
+    provide { http.Client.Stub(route(.Post, "/api/v1/batch/emails?site_uuid=site", 200, "{\"results\":1}")) } {
+        assert (sample().send_email(email) ?? "") == "{\"results\":1}"
+    }
+}
+
+test "event type escapes quotes and partial acceptance stays visible" {
+    let event = Event { email: "a@example.com", event_type: "Bought \"book\"", details: "{\"quantity\":2}" }
+    let text = event.to_json() ?? ""
+    assert (std.json.Cursor.new(text).str_or("type", "") ?? "") == event.event_type
+    let reply = "{\"results\":0,\"failed\":1,\"errors\":[{\"index\":0,\"error\":\"invalid\"}]}"
+    provide { http.Client.Stub(route(.Post, "/api/v1/batch/events?site_uuid=site", 200, reply)) } {
+        assert (sample().track(event) ?? "") == reply
+    }
+    event.fields = "[]"
+    assert (try event.to_json()).is_err()
+}
+
+test "empty successes and malformed responses" {
+    provide { http.Client.Stub(route(.Delete, "/api/v1/teams/12", 204, "")) } {
+        assert (sample().delete_team(12) ?? "failed") == ""
+    }
+    provide { http.Client.Stub(route(.Get, "/api/v1/user", 200, "<html>")) } {
+        let response: Option<str> = try sample().get_current_user()
+        assert response.is_none()
+    }
+}
+
+test "billing and rate limit failures include status and raw body" {
+    let statuses: Vec<u16> = [401, 402, 422, 429]
+    for status in statuses {
+        let body = "{\"code\":\"blocked\",\"error\":\"Request refused\"}"
+        provide { http.Client.Stub(route(.Get, "/api/v1/user", status, body)) } {
+            let matched = try {
+                let _ = sample().get_current_user()?
+                false
+            } catch {
+                ApiError { status: actual, code, message, body: raw, .. } =>
+                    status == actual && code == "blocked" && message == "Request refused" && raw == body,
+                _ => { assert false; false },
+            }
+            assert matched
+        }
+    }
+}
